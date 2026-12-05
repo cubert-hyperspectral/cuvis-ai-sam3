@@ -156,5 +156,6 @@ Thumbs.db
 .claude/
 .cursor/
 .ruff_cache/
+.codegraph/
 models/
 outputs/
