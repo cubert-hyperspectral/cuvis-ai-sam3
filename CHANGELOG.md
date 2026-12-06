@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The `sam3` and `sam3.1` weight descriptions state the SAM License conditions: commercial use is allowed, the licence goes along with the weights, and there is no military, warfare, nuclear, espionage or weapons end use, nothing under ITAR and no reverse engineering. CuvisNEXT shows these descriptions under Model weights.
+
 ## 0.6.1 - 2026-11-17
 
 - A pipeline whose `SAM31TextPropagation` sets `weight_name: sam3.1` needs the `sam3.1` weights alone. The `sam3` row is now the default row of the `weight_name` group (`selected_by="weight_name"`, `default=True`): a host gives a node that does not set `weight_name` the default row and a node that sets it the row it names. In 0.6.0 the `sam3` row had no selector, so a host that provisions rows per plugin, as CuvisNEXT does, asked for the SAM 3 checkpoint (3.45 GB) as well, although the SAM 3.1 node never loads it. Nothing changes for the SAM 3 nodes and their pipelines: they take no `weight_name`, keep needing `sam3`, and `sam3` stays a default download of the plugin. Set `weight_name: sam3.1` in every SAM 3.1 pipeline: a node that leaves it out still loads `sam3.1`, but a host provisions `sam3` for it.

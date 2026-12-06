@@ -14,6 +14,11 @@ and a node that sets it the row it names. Only ``SAM31TextPropagation`` takes th
 hyper-parameter, so every other node asks for ``sam3`` and a pipeline needs ``sam3.1``
 only where that node names it. A row without ``selected_by`` would be provisioned for
 every node of the plugin, the SAM 3.1 node included.
+
+Both checkpoints come under Meta's SAM License: commercial use is allowed, a copy of the
+licence goes along with the weights, and the licence bars military, warfare, nuclear,
+espionage and weapons end uses, anything under ITAR, and reverse engineering. The row
+descriptions say so, because CuvisNEXT shows them under Model weights.
 """
 
 from __future__ import annotations
@@ -22,6 +27,12 @@ from cuvis_ai_schemas.plugin import AuxFile, PluginWeightEntry
 
 PLUGIN_NAME = "sam3"
 """The manifest name of this plugin (what pipelines list under ``plugins:``)."""
+
+_SAM_LICENSE_NOTE = (
+    " SAM License: commercial use is allowed; pass the licence on with the weights; no "
+    "military, warfare, nuclear, espionage or weapons end use, nothing under ITAR, no reverse "
+    "engineering."
+)
 
 WEIGHTS: tuple[PluginWeightEntry, ...] = (
     PluginWeightEntry(
@@ -50,6 +61,7 @@ WEIGHTS: tuple[PluginWeightEntry, ...] = (
             "SAM3 checkpoint for the magic-wand point expansion, text / box / mask "
             "propagation and segment-everything nodes; every SAM 3 node needs it unless "
             "checkpoint_path points at a local file (mirror of facebook/sam3 at 3c879f39)."
+            + _SAM_LICENSE_NOTE
         ),
     ),
     PluginWeightEntry(
@@ -77,7 +89,7 @@ WEIGHTS: tuple[PluginWeightEntry, ...] = (
             "SAM 3.1 Object Multiplex checkpoint for SAM31TextPropagation, the text-prompt "
             "tracker that costs about the same for one object as for sixteen; needed where a "
             "pipeline sets weight_name to sam3.1, unless checkpoint_path points at a local "
-            "file (mirror of facebook/sam3.1 at daa63191)."
+            "file (mirror of facebook/sam3.1 at daa63191)." + _SAM_LICENSE_NOTE
         ),
     ),
 )
