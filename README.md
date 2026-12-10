@@ -3,9 +3,9 @@
   <img alt="Cubert banner" src="https://raw.githubusercontent.com/cubert-hyperspectral/cuvis.sdk/main/branding/logo/banner.png">
 </picture>
 
-# Cuvis.AI SAM3
+# CUVIS.AI SAM3
 
-Cuvis.AI plugin that adapts SAM3 for Cuvis.AI stream-mode applications, bringing promptable segmentation and tracking to Cuvis.AI pipelines. Maintained by Cubert GmbH as part of the Cuvis.AI ecosystem.
+CUVIS.AI plugin that adapts SAM3 for CUVIS.AI stream-mode applications, bringing promptable segmentation and tracking to CUVIS.AI pipelines. Maintained by Cubert GmbH as part of the CUVIS.AI ecosystem.
 
 ## Capabilities
 
@@ -29,7 +29,7 @@ cd cuvis-ai-sam3
 uv sync --all-extras
 ```
 
-For Cuvis.AI usage examples, see the SAM3 object-tracking pipelines in [cuvis-ai](https://github.com/cubert-hyperspectral/cuvis-ai/tree/main/examples/object_tracking/sam3).
+For CUVIS.AI usage examples, see the SAM3 object-tracking pipelines in [cuvis-ai](https://github.com/cubert-hyperspectral/cuvis-ai/tree/main/examples/object_tracking/sam3).
 
 For the original upstream SAM3 repository README, installation details, research background, and example notebooks, see [README_original.md](README_original.md).
 
