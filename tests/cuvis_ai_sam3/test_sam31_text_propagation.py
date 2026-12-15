@@ -54,6 +54,8 @@ class _FakeMultiplexModel:
         self._param = torch.nn.Parameter(torch.zeros(1))
         self.prompts: list[tuple[int, str]] = []
         self.steps: list[int] = []
+        # Scores of the detections that match the running tracks, per frame: {frame: {id: score}}.
+        self.matched_scores: dict[int, dict[int, float]] = {}
 
     def parameters(self):  # noqa: ANN201 - mirrors nn.Module.parameters
         return iter([self._param])
@@ -61,6 +63,12 @@ class _FakeMultiplexModel:
     def _detect(self, **kwargs: Any) -> tuple[str, str]:
         self.detector_calls.append(kwargs)
         return "detections", "backbone"
+
+    def run_tracker_update_planning_phase(self, *, frame_idx: int, det_out: dict[str, Any]):
+        matches = self.matched_scores.get(frame_idx, {})
+        return {
+            "det_to_matched_trk_obj_ids": {i: np.array([obj]) for i, obj in enumerate(matches)}
+        }, {}
 
     def _frame_output(self, state: dict[str, Any]) -> dict[str, torch.Tensor]:
         height, width = state["orig_height"], state["orig_width"]
@@ -135,6 +143,10 @@ class _FakeMultiplexModel:
             ] = set()
             inference_state["cached_frame_outputs"][frame_idx] = {0: None}
             self.steps.append(frame_idx)
+            scores = list(self.matched_scores.get(frame_idx, {}).values())
+            self.run_tracker_update_planning_phase(
+                frame_idx=frame_idx, det_out={"scores": torch.tensor(scores)}
+            )
             yield frame_idx, self._frame_output(inference_state)
             frame_idx += 1
 
@@ -173,19 +185,30 @@ def _run(node: SAM31TextPropagation, prompts: dict[int, str], n_frames: int) -> 
 # ---------------------------------------------------------------------------
 
 
-def test_ports_are_those_of_sam3_text_propagation() -> None:
-    for specs, reference in (
-        (SAM31TextPropagation.INPUT_SPECS, SAM3TextPropagation.INPUT_SPECS),
-        (SAM31TextPropagation.OUTPUT_SPECS, SAM3TextPropagation.OUTPUT_SPECS),
+def test_ports_are_those_of_sam3_text_propagation_plus_the_score_limit() -> None:
+    for specs, reference, added in (
+        (SAM31TextPropagation.INPUT_SPECS, SAM3TextPropagation.INPUT_SPECS, "new_det_thresh"),
+        (
+            SAM31TextPropagation.OUTPUT_SPECS,
+            SAM3TextPropagation.OUTPUT_SPECS,
+            "new_det_thresh_range",
+        ),
     ):
-        assert set(specs) == set(reference)
-        for name, spec in specs.items():
-            other = reference[name]
+        assert set(specs) == set(reference) | {added}
+        for name, other in reference.items():
+            spec = specs[name]
             assert (spec.dtype, spec.shape, spec.optional) == (
                 other.dtype,
                 other.shape,
                 other.optional,
             ), name
+
+
+def test_the_score_limit_is_a_port_a_host_can_show_as_a_slider() -> None:
+    """Optional, one number, and named like its hparam: what a host looks for in a tunable."""
+    spec = SAM31TextPropagation.INPUT_SPECS["new_det_thresh"]
+    assert (spec.dtype, spec.shape, spec.optional) == (torch.float32, (1,), True)
+    assert "new_det_thresh" in SAM31TextPropagation().hparams
 
 
 def test_node_is_exported_and_not_tagged_exportable() -> None:
@@ -261,6 +284,141 @@ def test_model_is_set_up_for_a_frame_by_frame_stream(fake_model) -> None:
     assert fake_model.det_nms_thresh == 0.2
     assert fake_model.suppress_overlapping_based_on_recent_occlusion_threshold == 0.8
     assert fake_model.builds.call_args.kwargs["max_num_objects"] == 32
+
+
+# ---------------------------------------------------------------------------
+# Score limit per call
+# ---------------------------------------------------------------------------
+
+
+def _limit(value: float) -> torch.Tensor:
+    return torch.tensor([value], dtype=torch.float32)
+
+
+def test_a_limit_given_for_a_call_reaches_the_model_before_its_detector_runs(fake_model) -> None:
+    """The first frame of a stream already opens tracks, so the limit has to be set by then."""
+    seen: list[float] = []
+    add_prompt = fake_model.add_prompt
+
+    def recording_add_prompt(*args: Any, **kwargs: Any) -> Any:
+        seen.append(fake_model.new_det_thresh)
+        return add_prompt(*args, **kwargs)
+
+    fake_model.add_prompt = recording_add_prompt
+    node = SAM31TextPropagation(new_det_thresh=0.65)
+
+    node.forward(rgb_image=_frame(), text_prompt="person", new_det_thresh=_limit(0.5))
+
+    assert seen == pytest.approx([0.5])
+
+
+def test_the_limit_follows_the_calls_without_a_restart_and_falls_back_to_the_hparam(
+    fake_model,
+) -> None:
+    node = SAM31TextPropagation(new_det_thresh=0.65)
+    node.forward(rgb_image=_frame(), text_prompt="person")
+    assert fake_model.new_det_thresh == pytest.approx(0.65)
+
+    node.forward(rgb_image=_frame(), new_det_thresh=_limit(0.45))
+    assert fake_model.new_det_thresh == pytest.approx(0.45)
+
+    node.forward(rgb_image=_frame())
+    assert fake_model.new_det_thresh == pytest.approx(0.65)
+    assert len(fake_model.prompts) == 1 and fake_model.steps == [0, 1, 2]
+
+
+def test_raising_the_limit_hides_running_objects_and_lowering_it_brings_them_back(
+    fake_model,
+) -> None:
+    """The two objects were found with 0.9 and 0.8; they keep their ids while hidden."""
+    node = SAM31TextPropagation(new_det_thresh=0.65)
+    (both,) = _run(node, {0: "person"}, 1)
+    assert both["object_ids"].tolist() == [[1, 2]]
+
+    one = node.forward(rgb_image=_frame(), new_det_thresh=_limit(0.85))
+    assert one["object_ids"].tolist() == [[1]]
+    assert one["detection_scores"][0].tolist() == pytest.approx([0.9])
+    assert one["category_ids"].shape == (1, 1)
+    assert set(one["mask"].unique().tolist()) == {0, 1}
+
+    none = node.forward(rgb_image=_frame(), new_det_thresh=_limit(0.95))
+    assert none["object_ids"].shape == (1, 0)
+    assert not none["mask"].any()
+
+    again = node.forward(rgb_image=_frame(), new_det_thresh=_limit(0.65))
+    assert again["object_ids"].tolist() == [[1, 2]]
+    assert set(again["mask"].unique().tolist()) == {1, 2}
+    assert len(fake_model.prompts) == 1 and fake_model.steps == [0, 1, 2, 3]
+
+
+def test_an_object_counts_with_the_best_score_it_has_had(fake_model) -> None:
+    """Found with 0.8 at the edge, seen with 0.95 later: the limit 0.9 keeps it from then on.
+
+    Its track takes every later detection of the same object, so no second track would show it.
+    """
+    fake_model.matched_scores = {1: {1: 0.95}, 2: {1: 0.5}}
+    node = SAM31TextPropagation()
+    node.forward(rgb_image=_frame(), text_prompt="person", new_det_thresh=_limit(0.65))
+
+    shown = [
+        node.forward(rgb_image=_frame(), new_det_thresh=_limit(0.92))["object_ids"].tolist()
+        for _ in range(2)
+    ]
+
+    assert shown == [[[2]], [[2]]]  # also on the frame where its detection is weak
+
+
+def test_a_new_prompt_forgets_the_scores_of_the_last_stream(fake_model) -> None:
+    """The model numbers the objects of a stream from 0 again."""
+    fake_model.matched_scores = {1: {1: 0.95}}
+    node = SAM31TextPropagation()
+    _run(node, {0: "person"}, 2)
+    fake_model.matched_scores = {}
+
+    output = node.forward(rgb_image=_frame(), text_prompt="car", new_det_thresh=_limit(0.92))
+
+    assert output["object_ids"].shape == (1, 0)
+
+
+def test_an_object_exactly_at_the_limit_is_shown(fake_model) -> None:
+    """The model opens a track at the limit, in float32, so the same comparison shows it."""
+    node = SAM31TextPropagation(new_det_thresh=0.9)
+    (output,) = _run(node, {0: "person"}, 1)
+    assert output["object_ids"].tolist() == [[1]]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        torch.tensor([float("nan")]),
+        torch.tensor([float("inf")]),
+        torch.tensor([-0.1]),
+        torch.tensor([1.1]),
+        torch.tensor([0.5, 0.6]),
+    ],
+    ids=["nan", "inf", "below 0", "above 1", "two values"],
+)
+def test_a_limit_that_is_no_score_is_refused_and_the_stream_goes_on(fake_model, value) -> None:
+    node = SAM31TextPropagation()
+    _run(node, {0: "person"}, 1)
+
+    with pytest.raises(ValueError, match="new_det_thresh"):
+        node.forward(rgb_image=_frame(), new_det_thresh=value)
+
+    (output,) = _run(node, {}, 1)
+    assert output["object_ids"].tolist() == [[1, 2]]
+    assert fake_model.steps == [0, 1]
+
+
+def test_the_range_starts_where_the_detector_stops(fake_model) -> None:
+    """A limit under the detection score changes nothing, so a slider has no use for it."""
+    node = SAM31TextPropagation(score_threshold_detection=0.3)
+    outputs = _run(node, {1: "person"}, 2)
+
+    for output in outputs:  # before the first prompt as well as after it
+        assert output["new_det_thresh_range"].dtype == torch.float32
+        assert output["new_det_thresh_range"].shape == (1, 2)
+        assert output["new_det_thresh_range"][0].tolist() == pytest.approx([0.3, 1.0])
 
 
 def test_the_same_prompt_again_keeps_the_running_tracks(fake_model) -> None:

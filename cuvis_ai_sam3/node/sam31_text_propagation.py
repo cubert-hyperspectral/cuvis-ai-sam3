@@ -22,6 +22,7 @@ import torch
 from cuvis_ai_core.node import Node
 from cuvis_ai_schemas.enums import NodeCategory, NodeTag
 from cuvis_ai_schemas.execution import Context
+from cuvis_ai_schemas.pipeline import PortSpec
 from loguru import logger
 
 from cuvis_ai_sam3 import shared_backbone as _shared
@@ -187,8 +188,10 @@ def _build_multiplex_model(
 class SAM31TextPropagation(Node):
     """Track the objects a text prompt names across RGB frames with SAM 3.1 Object Multiplex.
 
-    Same ports as :class:`~cuvis_ai_sam3.node.sam3_streaming_propagation.SAM3TextPropagation`,
-    so a pipeline keeps its wiring. To move one over, swap the class name, set
+    It has the ports of :class:`~cuvis_ai_sam3.node.sam3_streaming_propagation.SAM3TextPropagation`,
+    so a pipeline keeps its wiring, and two of its own: the optional input ``new_det_thresh``
+    sets the score limit for one call, and ``new_det_thresh_range`` reports the span in which
+    that limit has an effect. To move a pipeline over, swap the class name, set
     ``weight_name: sam3.1`` and replace the SAM 3 hparam ``max_tracker_states`` by
     ``max_num_objects``. Frames before the first ``text_prompt`` return an empty label map. A
     prompt starts the tracker on its frame; every later frame advances it by one step and
@@ -221,7 +224,13 @@ class SAM31TextPropagation(Node):
     score_threshold_detection : float
         Lowest detection score that counts as a detection of the prompt.
     new_det_thresh : float
-        Lowest detection score that opens a new track.
+        Lowest detection score that opens a new track and shows a running one. The input of the
+        same name replaces it for one call. A running track counts with the best score the
+        detector has given it so far; one below the limit is left out of the outputs but goes
+        on, so a lower limit brings it back under its old id. Pixels it shares with another
+        object stay background meanwhile: the model has assigned them before the limit is read.
+        Below ``score_threshold_detection`` the limit changes nothing, since such detections
+        are dropped earlier.
     det_nms_thresh : float
         Overlap above which the weaker of two detections is dropped, measured as the
         intersection over the smaller of the two masks (not IoU): a mask nested in another
@@ -250,8 +259,25 @@ class SAM31TextPropagation(Node):
         }
     )
 
-    INPUT_SPECS = dict(SAM3TextPropagation.INPUT_SPECS)
-    OUTPUT_SPECS = dict(SAM3TextPropagation.OUTPUT_SPECS)
+    INPUT_SPECS = {
+        **SAM3TextPropagation.INPUT_SPECS,
+        "new_det_thresh": PortSpec(
+            dtype=torch.float32,
+            shape=(1,),
+            description="Lowest detection score that opens a new track and shows a running "
+            "one, for this call [1]; replaces the `new_det_thresh` hparam.",
+            optional=True,
+        ),
+    }
+    OUTPUT_SPECS = {
+        **SAM3TextPropagation.OUTPUT_SPECS,
+        "new_det_thresh_range": PortSpec(
+            dtype=torch.float32,
+            shape=(1, 2),
+            description="Span in which `new_det_thresh` has an effect [1, 2]: from "
+            "`score_threshold_detection` to 1.",
+        ),
+    }
 
     def __init__(
         self,
@@ -285,6 +311,8 @@ class SAM31TextPropagation(Node):
         self._category_ids: dict[str, int] = {}
         self._export_ids: dict[int, int] = {}
         self._next_export_id: int = 1
+        # Best detection score of each track of the running stream, by the model's object id.
+        self._best_scores: dict[int, float] = {}
 
         super().__init__(
             checkpoint_path=checkpoint_path,
@@ -338,6 +366,7 @@ class SAM31TextPropagation(Node):
             int(getattr(tracker, "num_maskmem", 7)),
         )
         self._guard_detector_lookahead(model)
+        self._note_matched_scores(model)
         self._model = model
         logger.info(
             "SAM 3.1 model loaded (image_size={}, max_num_objects={}, memory window={} frames)",
@@ -369,6 +398,34 @@ class SAM31TextPropagation(Node):
 
         detector.forward_video_grounding_multigpu = forward_grounding_on_buffered_frames
         detector._streaming_guard_installed = True
+
+    def _note_matched_scores(self, model: Any) -> None:
+        """Keep the best detection score of every running track.
+
+        The model reports a track with the score of its first detection, which is low for an
+        object that came in at the edge of the picture. Its later detections only show up in the
+        plan that matches detections to tracks, so they are read there.
+        """
+        plan_update = model.run_tracker_update_planning_phase
+
+        def plan_update_and_note_scores(*args: Any, det_out: dict[str, Any], **kwargs: Any) -> Any:
+            """Plan the tracker update and note the scores of the matched detections."""
+            plan, metadata = plan_update(*args, det_out=det_out, **kwargs)
+            matches = plan["det_to_matched_trk_obj_ids"]
+            if matches:
+                scores = det_out["scores"].float().cpu().tolist()
+                for detection, object_ids in matches.items():
+                    for object_id in object_ids:
+                        self._note_score(int(object_id), scores[detection])
+            return plan, metadata
+
+        model.run_tracker_update_planning_phase = plan_update_and_note_scores
+
+    def _note_score(self, object_id: int, score: float) -> float:
+        """Note a detection score of a track and return the best one it has had."""
+        best = max(score, self._best_scores.get(object_id, score))
+        self._best_scores[object_id] = best
+        return best
 
     def _model_device(self) -> torch.device:
         """Device the loaded model lives on."""
@@ -430,6 +487,7 @@ class SAM31TextPropagation(Node):
         self._inference_state = None
         self._active_prompt = None
         self._active_category_id = 0
+        self._best_scores.clear()
 
     def reset(self) -> None:
         """Start over for a new video: no prompt, no tracks, ids from 1. The model stays loaded."""
@@ -528,9 +586,8 @@ class SAM31TextPropagation(Node):
         """Open a stream on ``frame`` with ``prompt`` and return its frame index (0).
 
         SAM 3.1 clears its tracker on every text prompt, so a prompt always opens a new
-        stream; a running one is dropped first.
+        stream; a running one is dropped first. The caller has built the model.
         """
-        self._ensure_model()
         self._drop_stream()
         try:
             self._frame_buffer = _FrameBuffer31(
@@ -652,37 +709,68 @@ class SAM31TextPropagation(Node):
             "detection_scores": torch.zeros(1, 0, dtype=torch.float32),
             "category_ids": torch.zeros(1, 0, dtype=torch.int64),
             "category_semantics": self._category_semantics(),
+            "new_det_thresh_range": torch.tensor(
+                [[self._score_threshold_detection, 1.0]], dtype=torch.float32
+            ),
         }
 
     def _pack_output(
-        self, postprocessed: dict[str, Any] | None, frame_shape: tuple[int, int]
+        self, postprocessed: dict[str, Any] | None, frame_shape: tuple[int, int], limit: float
     ) -> dict[str, torch.Tensor]:
-        """Turn the model's per-object masks into one label map with stable ids from 1."""
+        """Turn the masks of the objects that reach ``limit`` into one label map, ids from 1."""
         if postprocessed is None or len(postprocessed["out_obj_ids"]) == 0:
             return self._empty_output(*frame_shape)
 
+        internal_ids = torch.as_tensor(postprocessed["out_obj_ids"]).reshape(-1)
+        scores = torch.as_tensor(postprocessed["out_probs"], dtype=torch.float32).reshape(-1)
+        best = [
+            self._note_score(*pair)
+            for pair in zip(internal_ids.tolist(), scores.tolist(), strict=True)
+        ]
+        # In float32, like the model's own test for a new track: one found at the limit shows.
+        shown = torch.tensor(best, dtype=torch.float32) >= limit
+        if not shown.any():
+            return self._empty_output(*frame_shape)
+
         export_ids = []
-        for internal_id in torch.as_tensor(postprocessed["out_obj_ids"]).reshape(-1).tolist():
+        for internal_id in internal_ids[shown].tolist():
             if internal_id not in self._export_ids:
                 self._export_ids[internal_id] = self._next_export_id
                 self._next_export_id += 1
             export_ids.append(self._export_ids[internal_id])
 
-        masks = torch.as_tensor(postprocessed["out_binary_masks"], dtype=torch.bool)
+        masks = torch.as_tensor(postprocessed["out_binary_masks"], dtype=torch.bool)[shown]
         label_map = torch.zeros(masks.shape[-2:], dtype=torch.int32, device=masks.device)
         for export_id, mask in zip(export_ids, masks, strict=True):
             label_map[mask] = export_id
 
-        scores = torch.as_tensor(postprocessed["out_probs"], dtype=torch.float32)
         return {
             "mask": label_map.unsqueeze(0),
             "object_ids": torch.tensor([export_ids], dtype=torch.int64),
-            "detection_scores": scores.reshape(1, -1),
+            "detection_scores": scores[shown].reshape(1, -1),
             "category_ids": torch.full(
                 (1, len(export_ids)), self._active_category_id, dtype=torch.int64
             ),
             "category_semantics": self._category_semantics(),
+            "new_det_thresh_range": torch.tensor(
+                [[self._score_threshold_detection, 1.0]], dtype=torch.float32
+            ),
         }
+
+    def _score_limit(self, value: torch.Tensor | None) -> float:
+        """The score limit of this call: the input when one is given, else the hparam."""
+        if value is None:
+            return self._new_det_thresh
+        if value.numel() != 1:
+            raise ValueError(
+                f"SAM31TextPropagation: new_det_thresh takes one value, got shape {tuple(value.shape)}."
+            )
+        limit = float(value)
+        if not 0.0 <= limit <= 1.0:  # refuses NaN as well
+            raise ValueError(
+                f"SAM31TextPropagation: new_det_thresh must be a score from 0 to 1, got {limit}."
+            )
+        return limit
 
     # -- Forward ----------------------------------------------------------------
 
@@ -691,6 +779,7 @@ class SAM31TextPropagation(Node):
         rgb_image: torch.Tensor,
         text_prompt: str | None = None,
         frame_id: torch.Tensor | None = None,  # noqa: ARG002 -- read by the sinks, not here
+        new_det_thresh: torch.Tensor | None = None,
         context: Context | None = None,  # noqa: ARG002
         **_: Any,
     ) -> dict[str, torch.Tensor]:
@@ -706,26 +795,36 @@ class SAM31TextPropagation(Node):
         frame_id : torch.Tensor | None
             Source frame index, accepted so the node wires like the SAM 3 node; the stream
             counts its own frames.
+        new_det_thresh : torch.Tensor | None
+            Lowest detection score that opens a new track on this frame and shows a running
+            one, shape ``[1]``, from 0 to 1; ``None`` uses the hparam.
 
         Returns
         -------
         dict[str, torch.Tensor]
             ``mask`` (int32 label map ``[1, H, W]``, 0 is background), ``object_ids``,
-            ``detection_scores``, ``category_ids`` (all ``[1, N]``) and ``category_semantics``
-            (UTF-8 JSON bytes of the category-id-to-text mapping).
+            ``detection_scores``, ``category_ids`` (all ``[1, N]``), ``category_semantics``
+            (UTF-8 JSON bytes of the category-id-to-text mapping) and ``new_det_thresh_range``
+            (``[1, 2]``).
+
+        Raises
+        ------
+        ValueError
+            ``new_det_thresh`` is not one number from 0 to 1. The stream goes on.
         """
         frame = rgb_image[0].detach().cpu().numpy()
         frame_shape = (int(frame.shape[0]), int(frame.shape[1]))
         prompt = SAM3TextPropagation._normalize_runtime_text_prompt(text_prompt)
+        limit = self._score_limit(new_det_thresh)
 
-        if prompt is not None and prompt != self._active_prompt:
-            frame_idx = self._start_stream(frame, prompt)
-        elif self._inference_state is None:
+        starts = prompt is not None and prompt != self._active_prompt
+        if not starts and self._inference_state is None:
             return _shared.outputs_on_device(self._empty_output(*frame_shape), rgb_image.device)
-        else:
-            frame_idx = self._append_frame(frame)
+        self._ensure_model()
+        self._model.new_det_thresh = limit  # read by the model on every frame
+        frame_idx = self._start_stream(frame, prompt) if starts else self._append_frame(frame)
 
-        result = self._pack_output(self._next_output(), frame_shape)
+        result = self._pack_output(self._next_output(), frame_shape, limit)
         self._prune_state(frame_idx)
         if frame_idx > 0 and frame_idx % 50 == 0 and torch.cuda.is_available():
             torch.cuda.empty_cache()

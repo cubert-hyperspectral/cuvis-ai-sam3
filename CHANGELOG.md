@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`SAM31TextPropagation` takes its score limit per call.** The new optional input `new_det_thresh` (`float32`, shape `[1]`, from 0 to 1) replaces the hparam of the same name for one frame, and the new output `new_det_thresh_range` (`[1, 2]`) reports the span in which it has an effect, from `score_threshold_detection` to 1. A host that shows tunable inputs can offer it as a slider on a running stream. The limit decides which detections open a new track, as before, and now also which running tracks are in the outputs: an object below it is left out of `mask`, `object_ids`, `detection_scores` and `category_ids` while its track goes on, and a lower limit brings it back under its old id. An object counts with the best score the detector has given it so far, so it does not flicker at a fixed limit, and an object that was found at the edge of the picture with a low score stays visible once it has been seen well. Pixels a hidden object shares with another one stay background. `detection_scores` still holds the score of the first detection. Without the input nothing changes: every track was opened at or above the hparam. A value outside 0 to 1, or more than one value, raises `ValueError` and leaves the stream running.
 - The README banner follows the reader's light or dark theme, and the README writes the product names as CUVIS.AI.
 
 ## 0.6.1 - 2026-11-17
