@@ -1179,7 +1179,10 @@ class SAM3TextPropagation(SAM3TrackerInference):
     """SAM3 streaming propagation with a text/concept prompt.
 
     Detects and tracks all objects matching runtime ``text_prompt`` inputs
-    (e.g. ``"person"`` or ``"car"``).
+    (e.g. ``"person"`` or ``"car"``). Frames before the first prompt return an empty label
+    map. A prompt that differs from the running one drops the running tracks and searches
+    anew from its frame on; the same prompt again changes nothing. Exported object ids keep
+    counting across prompts, and every prompt text keeps its own category id.
     """
 
     _category = NodeCategory.MODEL
@@ -1204,7 +1207,8 @@ class SAM3TextPropagation(SAM3TrackerInference):
         "text_prompt": PortSpec(
             dtype=str,
             shape=(),
-            description="Optional text prompt applied on the current frame.",
+            description="Optional text prompt; one that differs from the running prompt starts "
+            "over on the current frame.",
             optional=True,
         ),
     }
@@ -1229,10 +1233,9 @@ class SAM3TextPropagation(SAM3TrackerInference):
         self._seed_source_stream_idx: int | None = None
         self._semantic_to_category_id: dict[str, int] = {}
         self._category_id_to_semantic: dict[int, str] = {}
-        self._export_obj_id_to_category_id: dict[int, int] = {}
         self._next_category_id: int = 1
-        self._current_prompt_category_id: int | None = None
-        self._last_successful_prompt_category_id: int | None = None
+        self._active_prompt: str | None = None
+        self._active_category_id: int = 0
         super().__init__(**kwargs)
 
     @property
@@ -1249,13 +1252,21 @@ class SAM3TextPropagation(SAM3TrackerInference):
     def reset(self) -> None:
         """Clear text-prompt-specific state in addition to the base streaming state."""
         super().reset()
-        self._seed_source_stream_idx = None
+        self._drop_stream()
         self._semantic_to_category_id.clear()
         self._category_id_to_semantic.clear()
-        self._export_obj_id_to_category_id.clear()
         self._next_category_id = 1
-        self._current_prompt_category_id = None
-        self._last_successful_prompt_category_id = None
+
+    def _drop_stream(self) -> None:
+        """Forget the running stream; the categories and the id counter stay."""
+        self._generator = None
+        self._frame_buffer = None
+        self._inference_state = None
+        # The model numbers the objects of a stream from 0 again; exported ids keep counting.
+        self._internal_to_export_obj_id.clear()
+        self._seed_source_stream_idx = None
+        self._active_prompt = None
+        self._active_category_id = 0
 
     @staticmethod
     def _normalize_runtime_text_prompt(text_prompt: str | None) -> str | None:
@@ -1299,56 +1310,23 @@ class SAM3TextPropagation(SAM3TrackerInference):
         result["category_semantics"] = self._encode_category_semantics()
         return result
 
-    def _apply_runtime_text_prompt(
-        self,
-        *,
-        prompt_text: str,
-        frame_idx: int,
-        reset_state: bool,
-    ) -> dict | None:
-        if self._inference_state is None:
-            raise RuntimeError("Inference state must be initialized before applying a text prompt.")
-        self._pin_prompt_frame(int(frame_idx))
-
-        state = self._inference_state
-        clamped_num_frames = int(frame_idx) + 1
-        original_num_frames = int(state.get("num_frames", clamped_num_frames))
-        original_tracker_num_frames: list[tuple[dict[str, Any], int]] = []
-
-        state["num_frames"] = int(clamped_num_frames)
-        for tracker_state in state.get("tracker_inference_states", []):
-            if isinstance(tracker_state, dict):
-                original_tracker_num_frames.append(
-                    (tracker_state, int(tracker_state.get("num_frames", clamped_num_frames)))
-                )
-                tracker_state["num_frames"] = int(clamped_num_frames)
-
+    def _start_stream(self, frame_np: np.ndarray, prompt: str) -> None:
+        """Drop the running stream and open one on this frame, as its frame 0, with ``prompt``."""
+        self._drop_stream()
         try:
+            self._initialize_stream_state(frame_np)
+            self._pin_prompt_frame(0)
+            self._mark_cudagraph_step_begin()
             with self._model_eval_context():
-                _, postprocessed = self._model.add_prompt(
-                    state,
-                    frame_idx=int(frame_idx),
-                    text_str=prompt_text,
-                    reset_state=bool(reset_state),
-                )
-        finally:
-            state["num_frames"] = int(original_num_frames)
-            for tracker_state, original_tracker_num_frames_value in original_tracker_num_frames:
-                tracker_state["num_frames"] = int(original_tracker_num_frames_value)
-
-        state["action_history"].clear()
-        return postprocessed
-
-    def _category_id_for_new_export_track(self) -> int:
-        category_id = self._current_prompt_category_id
-        if category_id is None:
-            category_id = self._last_successful_prompt_category_id
-        if category_id is None:
-            raise RuntimeError(
-                "SAM3TextPropagation encountered a new exported track without any successful text "
-                "prompt category in state."
-            )
-        return int(category_id)
+                self._model.add_prompt(self._inference_state, frame_idx=0, text_str=prompt)
+            # An empty history makes the model track every object of the prompt.
+            self._inference_state["action_history"].clear()
+            self._start_generator(start_frame_idx=0)
+        except Exception:
+            self._drop_stream()
+            raise
+        self._active_prompt = prompt
+        self._active_category_id = self._reserve_category_id(prompt)
 
     def _pack_output(
         self,
@@ -1356,18 +1334,7 @@ class SAM3TextPropagation(SAM3TrackerInference):
         frame_shape: tuple[int, int] | None = None,
     ) -> dict[str, torch.Tensor]:
         result = super()._pack_output(postprocessed, frame_shape=frame_shape)
-        export_object_ids = [
-            int(value) for value in result["object_ids"].reshape(-1).to(dtype=torch.int64).tolist()
-        ]
-        category_ids: list[int] = []
-        for export_object_id in export_object_ids:
-            category_id = self._export_obj_id_to_category_id.get(export_object_id)
-            if category_id is None:
-                category_id = self._category_id_for_new_export_track()
-                self._export_obj_id_to_category_id[export_object_id] = int(category_id)
-            category_ids.append(int(category_id))
-
-        result["category_ids"] = torch.tensor([category_ids], dtype=torch.int64)
+        result["category_ids"] = torch.full_like(result["object_ids"], self._active_category_id)
         result["category_semantics"] = self._encode_category_semantics()
         return result
 
@@ -1387,55 +1354,23 @@ class SAM3TextPropagation(SAM3TrackerInference):
         source_frame_id = self._resolve_source_frame_id(frame_id, fallback_stream_idx=stream_idx)
         self._register_source_frame_id(stream_idx, source_frame_id)
 
-        normalized_prompt = self._normalize_runtime_text_prompt(text_prompt)
-        has_prompt = normalized_prompt is not None
-        prompt_category_id: int | None = None
-        if normalized_prompt is not None:
-            prompt_category_id = self._reserve_category_id(normalized_prompt)
+        prompt = self._normalize_runtime_text_prompt(text_prompt)
+        starts = prompt is not None and prompt != self._active_prompt
+        if not starts and self._inference_state is None:
+            self._frame_idx += 1
+            return _shared.outputs_on_device(self._empty_output(*frame_shape), rgb_image.device)
 
-        if self._inference_state is not None or has_prompt:
-            self._ensure_model()
-
-        self._current_prompt_category_id = None
-        internal_frame_idx: int | None = None
-
-        if self._inference_state is None:
-            if not has_prompt:
-                self._frame_idx += 1
-                return _shared.outputs_on_device(self._empty_output(*frame_shape), rgb_image.device)
-
-            self._initialize_stream_state(frame_np)
+        self._ensure_model()
+        if starts:
+            self._start_stream(frame_np, prompt)
             self._seed_source_stream_idx = stream_idx
             internal_frame_idx = 0
-            self._mark_cudagraph_step_begin()
-            self._apply_runtime_text_prompt(
-                prompt_text=normalized_prompt,
-                frame_idx=internal_frame_idx,
-                reset_state=True,
-            )
-            self._current_prompt_category_id = int(prompt_category_id)
-            self._last_successful_prompt_category_id = int(prompt_category_id)
-            self._start_generator(start_frame_idx=internal_frame_idx)
         else:
             internal_frame_idx = self._frame_buffer.add(frame_np)
             self._extend_state_for_frame(internal_frame_idx)
-            if has_prompt:
-                self._mark_cudagraph_step_begin()
-                self._apply_runtime_text_prompt(
-                    prompt_text=normalized_prompt,
-                    frame_idx=internal_frame_idx,
-                    reset_state=False,
-                )
-                self._current_prompt_category_id = int(prompt_category_id)
-                self._last_successful_prompt_category_id = int(prompt_category_id)
-                self._start_generator(start_frame_idx=internal_frame_idx)
-
-        if internal_frame_idx is None:
-            raise RuntimeError("Internal frame index was not initialized for text propagation.")
 
         _yield_frame_idx, postprocessed = self._next_generator_output(internal_frame_idx)
         result = self._pack_output(postprocessed, frame_shape=frame_shape)
-        self._current_prompt_category_id = None
 
         self._evict_excess_tracker_states(internal_frame_idx)
         self._prune_state_for_frame(internal_frame_idx)

@@ -246,10 +246,9 @@ class TestStreamingCleanup:
         node._seed_source_stream_idx = 4
         node._semantic_to_category_id["person"] = 1
         node._category_id_to_semantic[1] = "person"
-        node._export_obj_id_to_category_id[9] = 1
         node._next_category_id = 2
-        node._current_prompt_category_id = 1
-        node._last_successful_prompt_category_id = 1
+        node._active_prompt = "person"
+        node._active_category_id = 1
 
         node.cleanup()
 
@@ -264,10 +263,9 @@ class TestStreamingCleanup:
         assert node._seed_source_stream_idx is None
         assert node._semantic_to_category_id == {}
         assert node._category_id_to_semantic == {}
-        assert node._export_obj_id_to_category_id == {}
         assert node._next_category_id == 1
-        assert node._current_prompt_category_id is None
-        assert node._last_successful_prompt_category_id is None
+        assert node._active_prompt is None
+        assert node._active_category_id == 0
 
     def test_bbox_cleanup_resets_seed_frame(self) -> None:
         node = SAM3BboxPropagation(name="test_bbox_cleanup")
@@ -310,10 +308,9 @@ class TestStreamingReset:
         node._seed_source_stream_idx = 4
         node._semantic_to_category_id["person"] = 1
         node._category_id_to_semantic[1] = "person"
-        node._export_obj_id_to_category_id[9] = 1
         node._next_category_id = 2
-        node._current_prompt_category_id = 1
-        node._last_successful_prompt_category_id = 1
+        node._active_prompt = "person"
+        node._active_category_id = 1
 
         node.reset()
 
@@ -329,10 +326,9 @@ class TestStreamingReset:
         assert node._seed_source_stream_idx is None
         assert node._semantic_to_category_id == {}
         assert node._category_id_to_semantic == {}
-        assert node._export_obj_id_to_category_id == {}
         assert node._next_category_id == 1
-        assert node._current_prompt_category_id is None
-        assert node._last_successful_prompt_category_id is None
+        assert node._active_prompt is None
+        assert node._active_category_id == 0
 
     def test_bbox_reset_keeps_model_clears_seed_frame(self) -> None:
         node = SAM3BboxPropagation(name="test_bbox_reset")
@@ -417,7 +413,6 @@ class TestSAM3TextPropagation:
         ]
         assert len(actual_calls) == 1
         assert all(call.kwargs["text_str"] == "person" for call in actual_calls)
-        assert all(call.kwargs["reset_state"] is True for call in actual_calls)
         assert node_text._model.propagate_in_video.call_count == 1
 
     def test_first_prompt_with_zero_matches_still_seeds_propagation(self) -> None:
@@ -453,9 +448,7 @@ class TestSAM3TextPropagation:
         assert node._seed_source_stream_idx == 0
         assert mock_model.propagate_in_video.call_count == 1
         assert any(
-            call.kwargs.get("frame_idx") == 0
-            and call.kwargs.get("text_str") == "ghost"
-            and call.kwargs.get("reset_state") is True
+            call.kwargs.get("frame_idx") == 0 and call.kwargs.get("text_str") == "ghost"
             for call in mock_model.add_prompt.call_args_list
         )
 
@@ -484,144 +477,96 @@ class TestSAM3TextPropagation:
         )
         assert node._source_frame_ids == [0, 1, 2, 3]
 
-    def test_later_text_prompt_updates_without_reset_and_assigns_new_category(self) -> None:
-        node = SAM3TextPropagation(name="test_later_prompt_update")
-        mock_model = _make_mock_model()
-        node._model = mock_model
-        node._ensure_model = MagicMock()
+    @staticmethod
+    def _node_finding(objects: dict[str, int]) -> SAM3TextPropagation:
+        """A node whose model finds ``objects[prompt]`` objects for the prompt of its state."""
+        node = SAM3TextPropagation(name="test_new_prompt")
+        model = _make_mock_model()
 
-        def _propagate_from_state(_inference_state, **kwargs):  # noqa: ANN001
-            start_frame_idx = int(kwargs.get("start_frame_idx", 0))
-            frame_idx = start_frame_idx
+        def _add_prompt(state, **kwargs):  # noqa: ANN001
+            state["text_prompt"] = kwargs["text_str"]
+            return 0, None
+
+        def _propagate(state, **kwargs):  # noqa: ANN001
+            frame_idx = int(kwargs["start_frame_idx"])
             while True:
-                if frame_idx < 2:
-                    masks = np.zeros((1, 10, 12), dtype=bool)
-                    masks[0, 1:5, 1:5] = True
-                    yield (
-                        frame_idx,
-                        {
-                            "out_obj_ids": np.array([1], dtype=np.int64),
-                            "out_probs": np.array([0.95], dtype=np.float32),
-                            "out_binary_masks": masks,
-                            "out_boxes_xywh": np.array(
-                                [[0.08, 0.10, 0.30, 0.30]], dtype=np.float32
-                            ),
-                        },
-                    )
-                else:
-                    masks = np.zeros((2, 10, 12), dtype=bool)
-                    masks[0, 1:5, 1:5] = True
-                    masks[1, 5:9, 6:10] = True
-                    yield (
-                        frame_idx,
-                        {
-                            "out_obj_ids": np.array([1, 2], dtype=np.int64),
-                            "out_probs": np.array([0.95, 0.81], dtype=np.float32),
-                            "out_binary_masks": masks,
-                            "out_boxes_xywh": np.array(
-                                [
-                                    [0.08, 0.10, 0.30, 0.30],
-                                    [0.50, 0.50, 0.30, 0.30],
-                                ],
-                                dtype=np.float32,
-                            ),
-                        },
-                    )
+                count = objects[state["text_prompt"]]
+                masks = np.zeros((count, 10, 12), dtype=bool)
+                for i in range(count):
+                    masks[i, i] = True
+                yield (
+                    frame_idx,
+                    {
+                        "out_obj_ids": np.arange(count, dtype=np.int64),
+                        "out_probs": np.full(count, 0.9, dtype=np.float32),
+                        "out_binary_masks": masks,
+                        "out_boxes_xywh": np.zeros((count, 4), dtype=np.float32),
+                    },
+                )
                 frame_idx += 1
 
-        mock_model.propagate_in_video.side_effect = _propagate_from_state
+        model.add_prompt.side_effect = _add_prompt
+        model.propagate_in_video.side_effect = _propagate
+        node._model = model
+        return node
 
-        results = _run_streaming(
-            node,
-            num_frames=3,
-            h=10,
-            w=12,
-            text_prompts=["person", None, "car"],
-        )
+    def test_a_new_prompt_opens_a_fresh_stream_under_a_new_category(self) -> None:
+        node = self._node_finding({"person": 2, "car": 1})
 
-        assert results[0]["category_ids"].tolist() == [[1]]
-        assert results[2]["object_ids"].tolist() == [[1, 2]]
-        assert results[2]["category_ids"].tolist() == [[1, 2]]
+        results = _run_streaming(node, num_frames=4, text_prompts=["person", None, "car", None])
+
+        assert [r["object_ids"].tolist() for r in results] == [[[1, 2]], [[1, 2]], [[3]], [[3]]]
+        assert results[2]["category_ids"].tolist() == [[2]]
         assert self._decode_category_semantics(results[2]) == {"1": "person", "2": "car"}
-        assert node._model.propagate_in_video.call_count == 2
-        assert [
-            call.kwargs.get("start_frame_idx")
-            for call in node._model.propagate_in_video.call_args_list
-        ] == [
-            0,
-            2,
+        prompts = node._model.add_prompt.call_args_list
+        assert [(c.kwargs["frame_idx"], c.kwargs["text_str"]) for c in prompts] == [
+            (0, "person"),
+            (0, "car"),
         ]
-        assert any(
-            call.kwargs.get("frame_idx") == 2
-            and call.kwargs.get("text_str") == "car"
-            and call.kwargs.get("reset_state") is False
-            for call in node._model.add_prompt.call_args_list
-        )
-        assert node._model.add_mask.call_count == 0
+        assert prompts[0].args[0] is not prompts[1].args[0]  # a state of its own
+        starts = node._model.propagate_in_video.call_args_list
+        assert [c.kwargs["start_frame_idx"] for c in starts] == [0, 0]
+        assert len(node._frame_buffer) == 2  # the frames of the running stream only
+        assert node._source_frame_ids == [0, 1, 2, 3]
+        assert node._seed_source_stream_idx == 2
 
-    def test_later_zero_match_prompt_still_applies_and_restarts_propagation(self) -> None:
-        node = SAM3TextPropagation(name="test_later_zero_prompt")
-        mock_model = _make_mock_model()
-        node._model = mock_model
-        node._ensure_model = MagicMock()
+    def test_a_new_prompt_without_a_match_drops_the_old_objects(self) -> None:
+        node = self._node_finding({"person": 2, "ghost": 0})
 
-        def _add_prompt_side_effect(_state, **kwargs):  # noqa: ANN001
-            if kwargs["text_str"] == "ghost":
-                return 0, {
-                    "out_obj_ids": np.array([], dtype=np.int64),
-                    "out_probs": np.array([], dtype=np.float32),
-                    "out_boxes_xywh": np.zeros((0, 4), dtype=np.float32),
-                    "out_binary_masks": np.zeros((0, 10, 12), dtype=bool),
-                }
-            return _make_mock_model().add_prompt.return_value
+        results = _run_streaming(node, num_frames=3, text_prompts=["person", "ghost", None])
 
-        mock_model.add_prompt.side_effect = _add_prompt_side_effect
+        assert [r["object_ids"].shape[1] for r in results] == [2, 0, 0]
+        assert not results[1]["mask"].any()
 
-        results = _run_streaming(
-            node,
-            num_frames=3,
-            h=10,
-            w=12,
-            text_prompts=["person", None, "ghost"],
-        )
+    def test_an_earlier_prompt_again_searches_anew_under_its_old_category(self) -> None:
+        node = self._node_finding({"person": 1, "car": 1})
 
-        assert results[2]["object_ids"].tolist() == [[1, 2]]
-        assert results[2]["category_ids"].tolist() == [[1, 1]]
-        assert self._decode_category_semantics(results[2]) == {"1": "person", "2": "ghost"}
-        assert node._model.propagate_in_video.call_count == 2
-        assert any(
-            call.kwargs.get("frame_idx") == 2
-            and call.kwargs.get("text_str") == "ghost"
-            and call.kwargs.get("reset_state") is False
-            for call in mock_model.add_prompt.call_args_list
-        )
-        assert mock_model.add_mask.call_count == 0
+        results = _run_streaming(node, num_frames=3, text_prompts=["person", "car", "person"])
 
-    def test_repeated_same_prompt_reuses_category_and_restarts_generator(self) -> None:
-        node = SAM3TextPropagation(name="test_repeat_same_prompt")
-        mock_model = _make_mock_model()
-        node._model = mock_model
-        node._ensure_model = MagicMock()
+        assert [r["category_ids"].tolist() for r in results] == [[[1]], [[2]], [[1]]]
+        assert [r["object_ids"].tolist() for r in results] == [[[1]], [[2]], [[3]]]
 
-        results = _run_streaming(
-            node,
-            num_frames=2,
-            h=10,
-            w=12,
-            text_prompts=["person", "person"],
-        )
+    def test_the_same_prompt_again_keeps_the_running_stream(self) -> None:
+        """A host may send the prompt with every frame."""
+        node = self._node_finding({"person": 2})
 
-        assert results[0]["category_ids"].tolist() == [[1, 1]]
-        assert results[1]["category_ids"].tolist() == [[1, 1]]
-        assert self._decode_category_semantics(results[1]) == {"1": "person"}
-        assert node._model.propagate_in_video.call_count == 2
-        assert mock_model.add_mask.call_count == 0
-        assert [
-            call.kwargs.get("reset_state") for call in mock_model.add_prompt.call_args_list
-        ] == [
-            True,
-            False,
-        ]
+        results = _run_streaming(node, num_frames=3, text_prompts=["person", "  person ", "person"])
+
+        assert [r["object_ids"].tolist() for r in results] == [[[1, 2]]] * 3
+        assert node._model.add_prompt.call_count == 1
+        assert node._model.propagate_in_video.call_count == 1
+
+    def test_a_prompt_that_fails_leaves_no_stream_and_can_be_sent_again(self) -> None:
+        node = self._node_finding({"person": 1, "car": 1})
+        _run_streaming(node, num_frames=1, text_prompts=["person"])
+        add_prompt = node._model.add_prompt.side_effect
+        node._model.add_prompt.side_effect = RuntimeError("out of memory")
+        with pytest.raises(RuntimeError, match="out of memory"):
+            node.forward(_rgb(), text_prompt="car")
+        assert node.forward(_rgb())["object_ids"].shape == (1, 0)
+
+        node._model.add_prompt.side_effect = add_prompt
+        assert node.forward(_rgb(), text_prompt="car")["object_ids"].tolist() == [[2]]
 
     def test_text_prompt_remaps_zero_internal_id_and_aligns_category_ids(self) -> None:
         node = SAM3TextPropagation(name="test_text_id_remap")
