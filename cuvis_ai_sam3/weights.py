@@ -3,7 +3,7 @@
 Side-effect free on purpose: this module only declares. ``cuvis_ai_sam3/__init__``
 registers the tuple with cuvis-ai-core's ``ModelWeights`` at import, and cuvis-ai's
 ``emit_metadata`` projects it into the plugin manifest's ``weights:`` block, so
-CuvisNEXT and the installer know what to provision without importing the plugin.
+CUVIS.NEXT and the installer know what to provision without importing the plugin.
 The pins come from ``tools/mirror_weights.py`` in cuvis-ai-core (the mirrors are
 ``cubert-gmbh/sam3``, a byte-identical copy of ``facebook/sam3`` at 3c879f39, and
 ``cubert-gmbh/sam3.1``, the same for ``facebook/sam3.1`` at daa63191).

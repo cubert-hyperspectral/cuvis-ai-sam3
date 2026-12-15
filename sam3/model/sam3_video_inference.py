@@ -873,7 +873,6 @@ class Sam3VideoInference(Sam3VideoBase):
         text_str=None,
         boxes_xywh=None,
         box_labels=None,
-        reset_state: bool = True,
     ):
         """
         Add text, point or box prompts on a single frame. This method returns the inference
@@ -892,10 +891,8 @@ class Sam3VideoInference(Sam3VideoBase):
             f"{frame_idx=} is out of range for a total of {num_frames} frames"
         )
 
-        # Since text prompts are semantic, the default behavior is to start over.
-        # Streaming integrations can opt out when experimenting with in-place prompt updates.
-        if reset_state:
-            self.reset_state(inference_state)
+        # since it's a semantic prompt, we start over
+        self.reset_state(inference_state)
 
         # 1) add text prompt
         if text_str is not None and text_str != "visual":
@@ -1408,7 +1405,6 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
         point_labels=None,
         obj_id=None,
         rel_coordinates=True,
-        reset_state: bool = True,
     ):
         if points is not None:
             # Tracker instance prompts
@@ -1435,7 +1431,6 @@ class Sam3VideoInferenceWithInstanceInteractivity(Sam3VideoInference):
                 text_str=text_str,
                 boxes_xywh=boxes_xywh,
                 box_labels=box_labels,
-                reset_state=reset_state,
             )
 
     @torch.inference_mode()
