@@ -1,10 +1,10 @@
-"""cuvis_ai_sam3: SAM3 wrapper and cuvis.ai plugin package.
+"""cuvis_ai_sam3: SAM3 wrapper and CUVIS.AI plugin package.
 
 This package lives inside the forked SAM3 repository and provides:
 
 - Access to the upstream SAM3 model builders
   (see :mod:`sam3.model_builder`).
-- cuvis.ai-compatible Nodes for video object tracking
+- CUVIS.AI-compatible Nodes for video object tracking
   (see :mod:`cuvis_ai_sam3.node`).
 - The plugin's weight declarations (see :mod:`cuvis_ai_sam3.weights`), registered
   with cuvis-ai-core's model-weight registry when the package is imported.
@@ -42,7 +42,7 @@ ModelWeights.register(PLUGIN_NAME, WEIGHTS)
 
 
 def register_all_nodes() -> int:
-    """Register all cuvis_ai_sam3 nodes in the cuvis.ai NodeRegistry.
+    """Register all cuvis_ai_sam3 nodes in the CUVIS.AI NodeRegistry.
 
     Returns
     -------

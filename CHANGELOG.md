@@ -5,6 +5,7 @@
 - **SAM 3 runs on torch 2.16.** That release removed `torch.jit.script`, so `import sam3` failed and no node could load. The two box helpers of the trackers, the contrastive loss and the transforms of the interactive image predictor are plain functions and modules now, on every torch version, with the same results. The nodes keep their ports and hparams.
 - CI runs the test suite on torch 2.16.0 too, next to the locked 2.11.
 - Security: the locked environment moves docutils to 0.23.2 and filelock to 4.7.0 for the advisories published in December. The CI audit ignores CVE-2026-137940 (pillow, ImageMath), which has no fixed release yet; the package uses no ImageMath.
+- The package docstring and description write the product name as CUVIS.AI.
 
 ## 0.7.0 - 2026-12-15
 
