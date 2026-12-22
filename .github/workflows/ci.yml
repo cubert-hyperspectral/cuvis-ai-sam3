@@ -136,7 +136,9 @@ jobs:
           # 46.0.7 ignores are gone too: the lock resolves cryptography 50.0.1.)
           # GHSA-xmj3-9gf7-h52w (setuptools): fixed in 84.1.0, behind the same <82 cap; the flaw sits in
           # the legacy egg install of a crafted wheel on Windows, a path this job never takes.
-          uv run pip-audit --desc on --skip-editable --ignore-vuln PYSEC-2022-42969 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2025-3000 --ignore-vuln PYSEC-2026-3447 --ignore-vuln GHSA-xmj3-9gf7-h52w
+          # CVE-2026-137940 (pillow): an ImageMath divide or modulo of INT32_MIN by -1 crashes the
+          # process. No pillow release carries a fix yet, and the package uses no ImageMath.
+          uv run pip-audit --desc on --skip-editable --ignore-vuln PYSEC-2022-42969 --ignore-vuln CVE-2026-3219 --ignore-vuln CVE-2025-3000 --ignore-vuln PYSEC-2026-3447 --ignore-vuln GHSA-xmj3-9gf7-h52w --ignore-vuln CVE-2026-137940
 
       - name: Run detect-secrets
         run: |
