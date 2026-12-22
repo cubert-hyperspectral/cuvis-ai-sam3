@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cuvis-ai-sam3"
 dynamic = ["version"]
-description = "SAM3 (Segment Anything Model 3) with a cuvis.ai-compatible plugin package."
+description = "SAM3 (Segment Anything Model 3) with a CUVIS.AI-compatible plugin package."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = { file = "LICENSE" }
@@ -45,7 +45,8 @@ dependencies = [
     "cuvis-ai-core>=0.17.3",
     "cuvis-ai-schemas>=0.12.0",
     # SAM3-specific dependencies (not provided by cuvis-ai-core)
-    "timm>=1.0.17",
+    # timm 1.0.24 and older call torch.jit.interface on import, which torch 2.16 removed.
+    "timm>=1.0.25",
     "tqdm",
     "ftfy==6.1.1",
     "regex",
